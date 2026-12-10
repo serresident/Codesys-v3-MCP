@@ -21,6 +21,7 @@ import io
 import time
 import json
 import traceback
+import hmac
 
 import System
 import clr
@@ -48,6 +49,9 @@ TCP_PORTS = [11888, 11889, 11890, 11891, 12888]
 TIMER_INTERVAL_MS = 100
 IPC_REQ_FILE = os.path.join(System.IO.Path.GetTempPath(), "codesys_ipc_req.json")
 IPC_RESP_FILE = os.path.join(System.IO.Path.GetTempPath(), "codesys_ipc_resp.json")
+TOOLKIT_TOKEN = os.environ.get("ABAK_TOOLKIT_TOKEN", "")
+_toolkit_sim = None
+_toolkit_app_guid = None
 
 # Очистка старых экземпляров таймеров при повторном запуске скрипта
 if "CODESYS_BRIDGE_TIMER" in globals() and globals()["CODESYS_BRIDGE_TIMER"] is not None:
@@ -716,8 +720,166 @@ COMMAND_MAP = {
     "import_xml": action_import_xml,
 }
 
+def has_toolkit_token(req):
+    try:
+        return bool(TOOLKIT_TOKEN) and hmac.compare_digest(
+            TOOLKIT_TOKEN.encode("utf-8"), req.get("token", "").encode("utf-8"))
+    except (AttributeError, TypeError):
+        return False
+
+
+def action_toolkit(req):
+    global _toolkit_sim, _toolkit_app_guid
+    if not has_toolkit_token(req):
+        return {"status": "error", "code": "toolkit_access_denied",
+                "message": "Configure matching ABAK_TOOLKIT_TOKEN values on the station and MCP host."}
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    from toolkit_v2161 import mcp_debug, mcp_devices, mcp_lang, mcp_ops, mcp_sim, mcp_trace
+    _toolkit_sim = mcp_sim
+    handlers = {
+        "tree": mcp_ops.op_tree,
+        "objects_read": mcp_ops.op_objects_read,
+        "objects_xml": mcp_ops.op_objects_xml,
+        "build": mcp_ops.op_build,
+        "library_signatures": mcp_lang.op_lang_signature,
+        "cross_references": mcp_lang.op_lang_xref,
+        "device_parameters": mcp_devices.op_devices_params,
+        "tasks": mcp_ops.op_tasks_list,
+        "preview_io_remap": None,
+        "trace_setup": mcp_trace.op_trace_setup,
+        "trace_record": mcp_trace.op_trace_record,
+        "sim_start": mcp_sim.op_sim_start,
+        "sim_stop": mcp_sim.op_sim_stop,
+        "sim_status": mcp_sim.op_sim_status,
+        "sim_control": mcp_sim.op_sim_control,
+        "sim_cycle": mcp_sim.op_sim_cycle,
+        "sim_read": mcp_sim.op_sim_read,
+        "sim_write": mcp_sim.op_sim_write,
+        "sim_test": None,
+        "debug_positions": mcp_debug.op_debug_positions,
+        "debug_set": mcp_debug.op_debug_set,
+        "debug_clear": mcp_debug.op_debug_clear,
+        "debug_status": mcp_debug.op_debug_status,
+        "debug_step": mcp_debug.op_debug_step,
+        "debug_continue": mcp_debug.op_debug_continue,
+        "import_graphical_xml": mcp_ops.op_object_import_xml,
+        "create_graphical": None,
+        "review_revert_text": None,
+    }
+    operation = req.get("operation")
+    args = req.get("args", {})
+    if operation not in handlers or not isinstance(args, dict):
+        return {"status": "error", "code": "bad_args", "message": "Invalid toolkit operation or arguments."}
+    try:
+        if operation in ("sim_control", "sim_cycle", "sim_read", "sim_write", "sim_test",
+                         "trace_record", "debug_set", "debug_clear", "debug_status",
+                         "debug_step", "debug_continue"):
+            mcp_sim._online()
+            ctx = mcp_ops.Ctx()
+            if (ctx.proj != mcp_sim.SIM["project"] or not _toolkit_app_guid
+                    or ctx.app_guid != _toolkit_app_guid):
+                raise mcp_ops.OpError("simulation_target_changed", "The active application changed.")
+        if operation == "sim_start":
+            if mcp_sim.SIM["online"] is not None:
+                raise mcp_ops.OpError("simulation_active", "Stop the current simulation first.")
+            ctx = mcp_ops.Ctx()
+            if ctx.app is None or mcp_sim.se.online.create_online_application(ctx.app).is_logged_in:
+                raise mcp_ops.OpError("not_offline", "Simulation requires an offline active application.")
+            _toolkit_app_guid = ctx.app_guid
+        if mcp_sim.SIM["online"] is not None and operation in (
+                "build", "library_signatures", "cross_references", "trace_setup",
+                "import_graphical_xml", "create_graphical", "review_revert_text"):
+            raise mcp_ops.OpError("simulation_active", "Stop the simulation before this operation.")
+        if operation == "sim_test":
+            return {"status": "ok", "result": run_toolkit_sim_test(mcp_sim, mcp_ops.OpError, args)}
+        if operation == "create_graphical":
+            return {"status": "ok", "result": create_toolkit_graphical(mcp_ops, args)}
+        if operation == "preview_io_remap":
+            return {"status": "ok", "result": mcp_devices.op_devices_remap(
+                {"pairs": args.get("pairs"), "dry_run": True, "save": False})}
+        if operation == "review_revert_text":
+            return {"status": "ok", "result": revert_toolkit_text(mcp_ops, args)}
+        return {"status": "ok", "result": handlers[operation](args)}
+    except mcp_ops.OpError as ex:
+        return {"status": "error", "code": ex.code, "message": ex.message}
+
+
+def revert_toolkit_text(ops, args):
+    ctx = ops.Ctx()
+    if ctx.proj.path != args["project_path"]:
+        raise ops.OpError("project_changed", "The active project changed.")
+    if ctx.app is None or ops.se.online.create_online_application(ctx.app).is_logged_in:
+        raise ops.OpError("not_offline", "Text review requires an offline active application.")
+    path = args["path"]
+    current = ops.op_objects_read({"paths": [path]})["objects"][0]
+    if current.get("error") or any(current.get(field) != value for field, value in args["expected"].items()):
+        raise ops.OpError("object_changed", "The object changed since diff was generated.")
+    replacement = dict(args["replacement"])
+    replacement.update({"path": path, "save": False})
+    return ops.op_object_write(replacement)
+
+
+def create_toolkit_graphical(ops, args):
+    ctx = ops.Ctx()
+    parent = ctx.resolve(args.get("parent") or ".")
+    name = args["name"].lower()
+    if any(ops.name_of(obj).lower() == name for obj in ops.children(parent)):
+        raise ops.OpError("already_exists", "The destination POU already exists.")
+    imported = ops.op_object_import_xml({"parent": args.get("parent"), "xml": args["xml"], "save": False})
+    added = imported["added"]
+    try:
+        if len(added) != 1 or ops.name_of(ctx.resolve(added[0])).lower() != name:
+            raise ops.OpError("unexpected_import", "PLCopen XML did not create the expected POU.")
+        ops.op_object_write({"path": added[0], "declaration": args["declaration"], "save": False})
+    except Exception:
+        for path in reversed(added):
+            ctx.resolve(path).remove()
+        raise
+    imported["saved"] = ctx.save_if(args)
+    return imported
+
+
+def run_toolkit_sim_test(sim, error_type, args):
+    """Write, step and assert against an already running simulator."""
+    steps = args.get("steps")
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 20:
+        raise error_type("bad_args", "Supply 1 to 20 simulation steps.")
+    for step in steps:
+        if (not isinstance(step, dict) or not isinstance(step.get("write", {}), dict)
+                or not isinstance(step.get("expect", {}), dict)
+                or type(step.get("cycles", 1)) is not int
+                or not 1 <= step.get("cycles", 1) <= 50):
+            raise error_type("bad_args", "Each step needs optional write/expect maps and 1 to 50 cycles.")
+    results = []
+    for step in steps:
+        if step.get("write"):
+            sim.op_sim_write({"values": step["write"]})
+        sim.op_sim_cycle({"count": step.get("cycles", 1)})
+        expected = step.get("expect", {})
+        actual = sim.op_sim_read({"names": sorted(expected)}) if expected else {"values": {}, "errors": {}}
+        failures = [name for name in sorted(expected)
+                    if actual["values"].get(name) != expected[name]]
+        results.append({"values": actual["values"], "errors": actual["errors"], "failed": failures})
+        if failures or actual["errors"]:
+            return {"passed": False, "steps": results}
+    return {"passed": True, "steps": results}
+
+
+COMMAND_MAP["toolkit"] = action_toolkit
+
+
 def dispatch_request(req):
     action = req.get("action", "")
+    if TOOLKIT_TOKEN and action != "status" and not has_toolkit_token(req):
+        return {"status": "error", "code": "toolkit_access_denied",
+                "message": "This bridge requires ABAK_TOOLKIT_TOKEN."}
+    if (_toolkit_sim is not None and _toolkit_sim.SIM["online"] is not None
+            and action not in ("status", "export", "toolkit")):
+        return {"status": "error", "code": "simulation_active",
+                "message": "Stop the toolkit simulation before using this bridge action."}
     handler = COMMAND_MAP.get(action)
     if not handler:
         return {"status": "error", "message": "Unknown action: %s" % action}

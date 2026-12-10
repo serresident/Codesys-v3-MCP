@@ -1,3 +1,4 @@
 # abak-ide-bridge dependencies
 # The core client uses pure Python standard library (socket, json, argparse).
-# No mandatory external pip packages are required.
+# MCP server dependency (the core CLI still uses the standard library).
+mcp==1.30.0

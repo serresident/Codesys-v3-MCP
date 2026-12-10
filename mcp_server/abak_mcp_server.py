@@ -15,12 +15,17 @@ import sys
 import os
 import json
 import socket
-from typing import Optional, Dict, Any, List
+import subprocess
+from difflib import unified_diff
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Lock
+from pathlib import Path
+from typing import Optional, Dict, Any, List, Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.fastmcp import FastMCP
 
 # Initialize MCP Server
-app = MCPServer("abak-ide-bridge")
+app = FastMCP("abak-ide-bridge")
 
 # Обеспечиваем доступ к пакету common при запуске MCP сервера
 repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -28,6 +33,163 @@ if repo_root not in sys.path:
     sys.path.insert(0, repo_root)
 
 from common.transport import BridgeTransport, send_tcp_request, DEFAULT_HOST, DEFAULT_PORT
+
+ToolkitOperation = Literal[
+    "tree", "objects_read", "objects_xml", "build", "library_signatures",
+    "cross_references", "device_parameters", "trace_setup", "trace_record",
+    "sim_start", "sim_stop", "sim_status", "sim_control", "sim_cycle", "sim_read",
+    "sim_write", "sim_test", "debug_positions", "debug_set", "debug_clear", "debug_status",
+    "debug_step", "debug_continue", "import_graphical_xml",
+    "create_graphical", "tasks", "preview_io_remap", "review_revert_text",
+]
+PANEL_URI = "ui://abak/sim-panel.html"
+PANEL_FILE = Path(__file__).with_name("panel") / "sim-panel.html"
+REVIEW_BASELINES = {}
+REVIEW_LOCK = Lock()
+
+
+@app.resource(PANEL_URI, mime_type="text/html;profile=mcp-app")
+def abak_panel_resource() -> str:
+    return PANEL_FILE.read_text(encoding="utf-8-sig")
+
+
+@app.tool(meta={"ui": {"resourceUri": PANEL_URI}})
+def abak_open_panel() -> Dict[str, Any]:
+    """Open the Abak.IDE project tree panel."""
+    return {"status": "ok"}
+
+
+@app.tool()
+def abak_toolkit(
+    operation: ToolkitOperation,
+    arguments: Optional[Dict[str, Any]] = None,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+) -> Dict[str, Any]:
+    """Run a supported CODESYS Toolkit v2.16.1 operation on the engineering station.
+
+    Build accepts check_all; library_signatures accepts names; cross_references
+    accepts name, kind, and build. Trace setup accepts name, variables or
+    diagrams, buffer_size, in_place, task, and every_n_cycles. Simulation and
+    debug use a simulation started by this bridge. Consult the Toolkit
+    integration guide for the complete operation argument contract.
+    sim_test accepts steps with write, cycles and expect (exact CODESYS strings).
+    """
+    token = os.environ.get("ABAK_TOOLKIT_TOKEN")
+    if not token:
+        return {"status": "error", "code": "toolkit_access_denied",
+                "message": "Set ABAK_TOOLKIT_TOKEN on the MCP host."}
+    try:
+        return send_tcp_request(
+            host, port,
+            {"action": "toolkit", "token": token, "operation": operation, "args": arguments or {}},
+            timeout=180.0,
+        )
+    except OSError as error:
+        return {"status": "error", "code": "bridge_unavailable", "message": str(error)}
+
+
+def convert_graphical(payload: Dict[str, Any]) -> Dict[str, Any]:
+    converter = Path(repo_root) / "common" / "graphical" / "dist" / "cli.mjs"
+    if not converter.is_file():
+        return {"status": "error", "message": "Build the graphical converter with npm in common/graphical."}
+    try:
+        timeout = 360 if payload.get("operation") == "rename_preview" else 20
+        process = subprocess.run(
+            ["node", str(converter)], input=json.dumps(payload), capture_output=True,
+            encoding="utf-8", timeout=timeout, check=False,
+        )
+        return json.loads(process.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        return {"status": "error", "message": str(error)}
+
+
+@app.tool()
+def abak_create_graphical(
+    name: str,
+    declaration: str,
+    kind: Literal["ld", "fbd", "cfc", "sfc"],
+    spec: Dict[str, Any],
+    parent: Optional[str] = None,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+) -> Dict[str, Any]:
+    """Create a new graphical POU in the active project; does not replace existing POUs."""
+    converted = convert_graphical({"name": name, "declaration": declaration, "kind": kind, "spec": spec})
+    if converted["status"] != "ok":
+        return converted
+    return abak_toolkit("create_graphical", {
+        "name": name, "xml": converted["result"], "declaration": declaration, "parent": parent,
+    }, host, port)
+
+
+@app.tool()
+def abak_read_graphical(path: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> Dict[str, Any]:
+    """Read a graphical POU as a structured LD/FBD/CFC/SFC description."""
+    response = abak_toolkit("objects_xml", {"paths": [path], "max_chars": 1000000}, host, port)
+    if response["status"] != "ok":
+        return response
+    records = response["result"]["objects"]
+    if not records or not records[0].get("xml") or records[0].get("truncated"):
+        return {"status": "error", "message": "A complete PLCopen XML object is required."}
+    return convert_graphical({"operation": "decode", "xml": records[0]["xml"]})
+
+
+@app.tool()
+def abak_rename_preview(
+    renames: List[Dict[str, Any]], host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+) -> Dict[str, Any]:
+    """Preview upstream batch renames, including I/O and task-event effects."""
+    return convert_graphical({"operation": "rename_preview", "arguments": {"renames": renames},
+                              "host": host, "port": port})
+
+
+@app.tool()
+def abak_review_text(
+    operation: Literal["accept", "diff", "revert"],
+    path: str,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    expected: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Review one textual object. Revert requires expected from a previous diff."""
+    try:
+        status = abak_status(host, port)
+    except OSError as error:
+        return {"status": "error", "message": str(error)}
+    if not status.get("project_open") or not status.get("project_path"):
+        return {"status": "error", "message": "No active project."}
+    response = abak_toolkit("objects_read", {"paths": [path]}, host, port)
+    if response["status"] != "ok":
+        return response
+    record = response["result"]["objects"][0]
+    current = {field: record[field] for field in ("declaration", "implementation")
+               if isinstance(record.get(field), str)}
+    if record.get("error") or not current:
+        return {"status": "error", "message": record.get("error", "Object has no textual content.")}
+    canonical = record["path"]
+    key = (host, port, status["project_path"], canonical)
+    with REVIEW_LOCK:
+        if operation == "accept":
+            REVIEW_BASELINES[key] = current
+            return {"status": "ok", "path": canonical}
+        baseline = REVIEW_BASELINES.get(key)
+    if baseline is None:
+        return {"status": "error", "message": "Accept a baseline for this object first."}
+    if baseline.keys() != current.keys():
+        return {"status": "error", "message": "The object's textual sections changed."}
+    if operation == "revert":
+        if expected != current:
+            return {"status": "error", "message": "Read a fresh diff before reverting."}
+        return abak_toolkit("review_revert_text", {"path": canonical, "expected": current,
+                            "replacement": baseline, "project_path": status["project_path"]}, host, port)
+    changes = {
+        field: "".join(unified_diff(before.splitlines(keepends=True),
+                                    current[field].splitlines(keepends=True),
+                                    fromfile="review/" + field, tofile="current/" + field))
+        for field, before in baseline.items()
+    }
+    return {"status": "ok", "path": canonical, "diff": changes, "expected": current}
 
 
 @app.tool()
@@ -127,9 +289,10 @@ def abak_inspect_device_parameters(device_name: str, host: str = DEFAULT_HOST, p
         port: TCP port of the bridge server.
     """
     code = """
-devs = script_engine.projects.primary.find('%s', True)
+device_name = %r
+devs = script_engine.projects.primary.find(device_name, True)
 if not devs:
-    print('DEVICE_NOT_FOUND: %s')
+    print('DEVICE_NOT_FOUND: ' + device_name)
 else:
     dev = devs[0]
     print('Device: ' + dev.get_name())
@@ -142,7 +305,7 @@ else:
                 print('  [MAPPABLE] ' + p.name + ' --> ' + str(var))
             else:
                 print('  [PARAM] ' + p.name + ' = ' + str(getattr(p, 'value', '')))
-""" % (device_name, device_name)
+""" % device_name
     return send_tcp_request(host, port, {"action": "exec", "code": code}, timeout=30.0)
 
 
@@ -314,8 +477,39 @@ def abak_import_plcopen_xml(file_path: str, host: str = DEFAULT_HOST, port: int 
 
 
 def main():
+    if sys.argv[1:] == ["--panel"]:
+        with ThreadingHTTPServer(("127.0.0.1", 8765), PanelHandler) as server:
+            print("http://127.0.0.1:8765/", flush=True)
+            server.serve_forever()
+        return
     # Run MCP server using standard IO transport
     app.run(transport="stdio")
+
+
+class PanelHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.headers.get("Host") != "127.0.0.1:8765":
+            self.send_error(403)
+            return
+        if self.path == "/":
+            data = PANEL_FILE.read_bytes()
+            content_type = "text/html; charset=utf-8"
+        elif self.path == "/tree":
+            try:
+                result = abak_toolkit("tree")
+            except (OSError, TimeoutError) as error:
+                result = {"status": "error", "message": str(error)}
+            data = json.dumps(result, ensure_ascii=False).encode("utf-8")
+            content_type = "application/json; charset=utf-8"
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
 
 
 if __name__ == "__main__":

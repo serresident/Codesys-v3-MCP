@@ -167,5 +167,8 @@ python client/abak_bridge_client.py --host 192.168.1.100 online-status
 
 ## 5. Интеграция с AI-агентами (Model Context Protocol)
 
+Для сборки расширения Toolkit v2.16.1, настройки доступа и запуска панели
+см. [руководство по интеграции Toolkit](docs/TOOLKIT_INTEGRATION.md).
+
 Проект полностью совместим со стандартом **MCP (Model Context Protocol)**. Подробные инструкции по подключению к **Antigravity**, **Claude Desktop**, **Cursor** и **VS Code** смотрите в документе:  
 👉 **[docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md)**

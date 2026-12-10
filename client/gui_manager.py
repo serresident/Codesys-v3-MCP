@@ -1203,6 +1203,10 @@ if devs:
         if code:
             req_data["code"] = code
         
+        token = os.environ.get("ABAK_TOOLKIT_TOKEN")
+        if token:
+            req_data["token"] = token
+
         try:
             with open(req_path, "w", encoding="utf-8") as f:
                 json.dump(req_data, f)

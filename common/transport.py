@@ -95,6 +95,9 @@ class BridgeTransport:
 
     def send_request(self, req_data: Dict[str, Any], port: Optional[int] = None, timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
         """Отправка JSON-RPC / REST запроса на сервер моста и парсинг HTTP-ответа."""
+        token = os.environ.get("ABAK_TOOLKIT_TOKEN")
+        if token and req_data.get("action") != "status" and "token" not in req_data:
+            req_data = dict(req_data, token=token)
         data = json.dumps(req_data, ensure_ascii=False).encode("utf-8")
         s, active_port = self.discover_active_connection(initial_port=port, timeout=min(2.0, timeout))
         s.settimeout(timeout)
